@@ -1,0 +1,5 @@
+secrets.yaml
+.esphome/
+tests/decoder_test
+tests/decode.inc
+__pycache__/

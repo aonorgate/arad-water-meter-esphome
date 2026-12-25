@@ -1,0 +1,69 @@
+# Home Assistant package: turns the ESP's 0-255 counter into a running total in m³.
+#
+# 1. Change sensor.arad_water_meter_counter (2 places) if your entity has another name.
+# 2. Save as config/packages/water_meter.yaml, check the configuration and restart.
+# 3. Type the dial reading into "Water Meter Dial Reading". The total starts from there.
+
+input_number:
+  water_meter_dial_reading:
+    name: Water Meter Dial Reading
+    icon: mdi:gauge
+    min: 0
+    max: 99999.9
+    step: 0.1
+    mode: box
+    unit_of_measurement: m³
+
+template:
+  - triggers:
+      - trigger: state
+        id: counter
+        entity_id: sensor.arad_water_meter_counter
+        to: null
+      - trigger: state
+        id: dial
+        entity_id: input_number.water_meter_dial_reading
+        to: null
+    conditions:
+      # The helper coming back after a restart has no earlier number, so it can't reset the total.
+      - condition: template
+        value_template: >-
+          {% if trigger.id == 'dial' %}
+            {{ trigger.from_state is not none and is_number(trigger.from_state.state)
+               and trigger.to_state is not none and is_number(trigger.to_state.state) }}
+          {% else %}
+            {{ is_number(states('sensor.water_meter_reading')) }}
+          {% endif %}
+    actions:
+      - variables:
+          counter: >-
+            {% set n = states('sensor.arad_water_meter_counter') %}
+            {{ n | int if is_number(n) and 0 <= n | float <= 255 else none }}
+          reading: >-
+            {% set old = states('sensor.water_meter_reading') | float(0) %}
+            {% set last = state_attr('sensor.water_meter_reading', 'counter') %}
+            {% if trigger.id == 'dial' %}
+              {{ dict(total=trigger.to_state.state | float | round(1), counter=counter, problem=false) }}
+            {% elif not is_number(counter) %}
+              {{ dict(total=old, counter=last, problem=state_attr('sensor.water_meter_reading', 'problem') | bool(false)) }}
+            {% elif not is_number(last) %}
+              {{ dict(total=old, counter=counter, problem=false) }}
+            {% else %}
+              {% set steps = (counter | int - last | int) % 256 %}
+              {% if steps > 100 %}
+                {{ dict(total=old, counter=last, problem=true) }}
+              {% else %}
+                {{ dict(total=(old + steps * 0.1) | round(1), counter=counter, problem=false) }}
+              {% endif %}
+            {% endif %}
+    sensor:
+      - name: Water Meter Reading
+        unique_id: arad_water_meter_reading
+        device_class: water
+        state_class: total_increasing
+        unit_of_measurement: m³
+        icon: mdi:water
+        state: "{{ reading.total }}"
+        attributes:
+          counter: "{{ reading.counter }}"
+          problem: "{{ reading.problem }}"

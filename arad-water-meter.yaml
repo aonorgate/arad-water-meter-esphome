@@ -1,0 +1,188 @@
+# Counts 100-litre steps from an Arad Dialog3G-EU water meter by radio.
+# ESP32-C3 + CC1101 868 MHz. See README.md for wiring and setup.
+#
+# It reads only the counter that the meter sends unencrypted. It does not
+# decrypt anything.
+
+substitutions:
+  name: arad-water-meter
+  friendly_name: Arad Water Meter
+
+  # Leave empty on the first run. "Last Meter Heard" then shows the ID to put here,
+  # six characters such as "12AB34".
+  meter_id: ""
+
+  # Ignore meters weaker than this (dBm). Yours, a few centimetres away, should be far stronger.
+  min_signal: "-75"
+
+  # Tuning, measured from one meter. Try the frequency first if you hear nothing.
+  frequency: 868.39MHz
+  symbol_rate: "106300"
+
+  # Wiring (ESP32-C3 SuperMini)
+  pin_sck: GPIO6
+  pin_mosi: GPIO7
+  pin_miso: GPIO5
+  pin_cs: GPIO10
+  pin_gdo0: GPIO0
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.0
+
+esp32:
+  variant: esp32c3
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: Water Meter Hotspot
+    password: !secret hotspot_password
+
+captive_portal:
+
+spi:
+  clk_pin: ${pin_sck}
+  mosi_pin: ${pin_mosi}
+  miso_pin: ${pin_miso}
+
+globals:
+  - id: good_messages
+    type: uint32_t
+    initial_value: "0"
+  - id: last_good_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_signal_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_heard_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: previous_counter      # counter in the previous message, -1 for none
+    type: int
+    initial_value: "-1"
+
+# 2-FSK, Manchester coded, one burst about every 12 seconds. docs/protocol.md has the details.
+cc1101:
+  id: radio
+  cs_pin: ${pin_cs}
+  gdo0_pin: ${pin_gdo0}
+  frequency: ${frequency}
+  modulation_type: 2-FSK
+  symbol_rate: ${symbol_rate}
+  fsk_deviation: 75kHz
+  filter_bandwidth: 406kHz
+  if_frequency: 203kHz
+  # Sync on the last header byte (C8), so the rest of the message fits the radio's 64-byte buffer
+  sync_mode: "16/16"
+  sync1: 0x5A
+  sync0: 0x6A
+  packet_mode: true
+  packet_length: 62
+  crc_enable: false
+  on_packet:
+    then:
+      - lambda: |-
+          // DECODE-BEGIN
+          if (x.size() != 62) return;
+          uint8_t d[31] = {0};
+          for (int i = 0; i < 248; i++) {
+            const int c = i * 2;
+            const uint8_t a = (x[c >> 3] >> (7 - (c & 7))) & 1;
+            const uint8_t b = (x[(c + 1) >> 3] >> (7 - ((c + 1) & 7))) & 1;
+            if (a == b && i < 240) return;  // damaged message (the last byte is often cut short)
+            if (b) d[i >> 3] |= 0x80 >> (i & 7);
+          }
+          char meter[7];
+          snprintf(meter, sizeof(meter), "%02X%02X%02X", d[1], d[2], d[3]);
+          const int counter = d[16];
+          // DECODE-END
+
+          const uint32_t now = millis();
+          const bool strong = rssi >= static_cast<float>(${min_signal});
+          if (!strong || strcasecmp(meter, "${meter_id}") != 0) {
+            // Not our meter, or no ID set yet: show what was heard, so the ID can be found
+            if (id(last_heard_ms) == 0 || now - id(last_heard_ms) >= 5000) {
+              id(last_heard_ms) = now;
+              char text[48];
+              snprintf(text, sizeof(text), "%s, %.0f dBm, counter %d", meter, rssi, counter);
+              id(last_heard).publish_state(text);
+            }
+            return;
+          }
+
+          id(last_good_ms) = now;
+          id(good_messages) += 1;
+          if (id(status).state != "Receiving") id(status).publish_state("Receiving");
+          if (id(good_messages) == 1 || now - id(last_signal_ms) >= 60000) {
+            id(last_signal_ms) = now;
+            id(signal).publish_state(rssi);
+          }
+
+          // Two messages in a row must agree before the counter is used
+          if (counter == id(previous_counter) &&
+              (!id(meter_counter).has_state() || id(meter_counter).state != counter)) {
+            id(meter_counter).publish_state(counter);
+          }
+          id(previous_counter) = counter;
+
+interval:
+  - interval: 30s
+    startup_delay: 5s
+    then:
+      - lambda: |-
+          const char *text = nullptr;
+          if (id(radio)->is_failed()) {
+            text = "Radio board not found, check wiring";
+          } else if (strlen("${meter_id}") == 0) {
+            text = "No meter_id set, see Last Meter Heard";
+          } else if (id(good_messages) == 0 && millis() < 300000) {
+            text = "Listening";
+          } else if (millis() - id(last_good_ms) > 300000) {
+            text = "No signal";
+          }
+          if (text != nullptr && id(status).state != text) id(status).publish_state(text);
+
+sensor:
+  - platform: template
+    id: meter_counter
+    name: "Counter"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: signal
+    name: "Signal"
+    device_class: signal_strength
+    unit_of_measurement: dBm
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: status
+    name: "Status"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: last_heard
+    name: "Last Meter Heard"
+    entity_category: diagnostic
+    update_interval: never
